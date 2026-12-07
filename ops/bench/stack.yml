@@ -7,7 +7,10 @@ Description: >
 Parameters:
   GitHubRepo:
     Type: String
-    Description: owner/name of the public repo
+    Description: >
+      The repo as it appears in GitHub's OIDC subject, without "repo:". Repos with
+      immutable subjects use owner@ID/name@ID (e.g. arjaythedev@187344207/mmo-server-challenge@1484956860);
+      check with: gh api repos/OWNER/NAME/actions/oidc/customization/sub
   VpcId:
     Type: AWS::EC2::VPC::Id
   ExistingOidcProviderArn:
