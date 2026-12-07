@@ -1,14 +1,13 @@
 name: Official benchmark
 
-# A maintainer adds the `benchmark` label to a submission PR (or runs this by hand).
+# A maintainer adds the `benchmark` label to a submission PR (benchmark-label.yml
+# starts this run from main), or runs this by hand.
 # Two fresh AWS boxes run the official ramp and 5-minute hold (docs/CORE.md -> Scoring),
 # the score is posted on the PR, and the boxes are terminated.
 #
-# pull_request_target runs THIS file from main, never the PR's copy, and the PR's
-# code is never checked out here: it only runs on the throwaway server box.
+# This file always runs from main, and the PR's code is never checked out here:
+# it only runs on the throwaway server box.
 on:
-  pull_request_target:
-    types: [labeled]
   workflow_dispatch:
     inputs:
       pr:
@@ -19,7 +18,6 @@ permissions: {}
 
 jobs:
   benchmark:
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'benchmark'
     runs-on: ubuntu-24.04
     environment: benchmark
     timeout-minutes: 360
@@ -30,7 +28,7 @@ jobs:
       issues: write
     env:
       AWS_REGION: us-east-2
-      PR: ${{ github.event.pull_request.number || inputs.pr }}
+      PR: ${{ inputs.pr }}
       RUN: ${{ github.run_id }}-${{ github.run_attempt }}
       GH_TOKEN: ${{ github.token }}
       BENCH_BUCKET: ${{ vars.BENCH_BUCKET }}
