@@ -6,6 +6,16 @@ use valk.time
 value GRID_CELL (25.0)
 value GRID_DIM (400)
 value GRID_TOTAL (160000)
+value HAUNT_GRID_CELL (250.0)
+value HAUNT_GRID_DIM (40)
+value HAUNT_GRID_TOTAL (1600)
+
+fn haunt_grid_coord(v: f32) uint $inline {
+    if v <= 0.0 : return 0
+    let c = (v / HAUNT_GRID_CELL).to(uint)
+    if c >= HAUNT_GRID_DIM : return HAUNT_GRID_DIM - 1
+    return c
+}
 
 value FL_CHANGED (1)
 value FL_DUE (2)
@@ -663,7 +673,6 @@ class Player {
     heat: f32 (0.0)
     overheat_until: u32 (0)
     atk_cd: u16 (14)
-    active_hunter: bool (false)
     ambient_cd: u16 (16)
     hazards: Array[ServerHazard] (.{})
     captured_haunts: Array[CapturedHaunt] (.{})
@@ -731,6 +740,8 @@ class World {
     hotspot_k: u64 (0)
     rifts: Array[RiftSlot] (.{})
     haunts: Array[WorldHaunt] (.{})
+    haunt_cell_start: Array[u32] (Array[u32]{ 0 x HAUNT_GRID_TOTAL + 1 })
+    haunt_cell_items: Array[u16] (.{})
     last_feed_tick: u32 (0)
     no_death: bool (false)
     accounts: AccountStore
@@ -795,6 +806,7 @@ class World {
             snap_lock: sl
             accounts: AccountStore.new(accounts_path)
         }
+        w.build_haunt_grid()
         // 3 simultaneous staggered Hell-Rifts with longer lifetimes (120s, 140s, 160s)
         w.rifts.append(RiftSlot { expires_tick: 1800, lifetime: 2400 })
         w.rifts.append(RiftSlot { expires_tick: 2600, lifetime: 2800 })
@@ -803,6 +815,66 @@ class World {
         w.place_rift(1)
         w.place_rift(2)
         return w
+    }
+
+    fn build_haunt_grid() {
+        let counts = Array[u32]{ 0 x HAUNT_GRID_TOTAL }
+        let hi: uint = 0
+        while hi < this.haunts.length {
+            let h = this.haunts.get(hi) ! break
+            if h.tier >= 1 {
+                let x0 = haunt_grid_coord(h.ax - 240.0)
+                let x1 = haunt_grid_coord(h.ax + 240.0)
+                let y0 = haunt_grid_coord(h.ay - 210.0)
+                let y1 = haunt_grid_coord(h.ay + 210.0)
+                let gy = y0
+                while gy <= y1 {
+                    let row = gy * HAUNT_GRID_DIM
+                    let gx = x0
+                    while gx <= x1 {
+                        counts[row + gx] = counts[row + gx] + 1
+                        gx++
+                    }
+                    gy++
+                }
+            }
+            hi++
+        }
+        let cursor = Array[u32]{ 0 x HAUNT_GRID_TOTAL }
+        let sum: u32 = 0
+        let c: uint = 0
+        while c < HAUNT_GRID_TOTAL {
+            this.haunt_cell_start[c] = sum
+            cursor[c] = sum
+            sum += counts[c]
+            c++
+        }
+        this.haunt_cell_start[HAUNT_GRID_TOTAL] = sum
+        this.haunt_cell_items = Array[u16]{ 0 x sum.to(uint) }
+        hi = 0
+        while hi < this.haunts.length {
+            let h = this.haunts.get(hi) ! break
+            if h.tier >= 1 {
+                let x0 = haunt_grid_coord(h.ax - 240.0)
+                let x1 = haunt_grid_coord(h.ax + 240.0)
+                let y0 = haunt_grid_coord(h.ay - 210.0)
+                let y1 = haunt_grid_coord(h.ay + 210.0)
+                let gy = y0
+                while gy <= y1 {
+                    let row = gy * HAUNT_GRID_DIM
+                    let gx = x0
+                    while gx <= x1 {
+                        let cell = row + gx
+                        let pos = cursor[cell]
+                        cursor[cell] = pos + 1
+                        this.haunt_cell_items[pos.to(uint)] = hi.to(u16)
+                        gx++
+                    }
+                    gy++
+                }
+            }
+            hi++
+        }
     }
 
     fn place_rift(idx: uint) {
@@ -1070,6 +1142,7 @@ class World {
             y: sy
             hp: 3
             unlocked_layers: this.map.free_mask
+            ambient_cd: (13 + (id % 13)).to(u16)
         }
         p.flags = p.compute_flags(this.tick)
         p.prev_flags = p.flags
@@ -1189,7 +1262,6 @@ class World {
             return
         }
         if ev.op == C_TETHER {
-            p.active_hunter = true
             let tier = ev.arg0
             if tier == 255 {
                 p.tether_active = false
@@ -1287,7 +1359,6 @@ class World {
             return
         }
         if ev.op == C_TRAP {
-            p.active_hunter = true
             if this.tick < p.knockout_until {
                 write_reject(p.events, C_TRAP, R_BAD_STATE)
                 return
@@ -1308,7 +1379,6 @@ class World {
             return
         }
         if ev.op == C_CHEST {
-            p.active_hunter = true
             let idx = ev.arg0.to(uint)
             if idx >= NUM_CHESTS {
                 write_reject(p.events, C_CHEST, R_BAD_INPUT)
@@ -1337,7 +1407,6 @@ class World {
             return
         }
         if ev.op == C_DEPOSIT {
-            p.active_hunter = true
             if p.plasma == 0 {
                 write_reject(p.events, C_DEPOSIT, R_TANK_EMPTY)
                 return
@@ -1368,7 +1437,6 @@ class World {
             return
         }
         if ev.op == C_BUY_UPGRADE {
-            p.active_hunter = true
             // Buy upgrades ANYWHERE using Plasma (spends carried tank plasma first, then safe vaulted plasma!)
             let uid = ev.arg0
             let total_plasma = p.cash + p.plasma.to(u64)
@@ -1689,11 +1757,15 @@ class World {
         let has_trap = p.trap_lv > 0 && tick < p.trap_until
         let trap_r2 = has_trap ? (trap_rad(p.trap_lv) + 36.0) * (trap_rad(p.trap_lv) + 36.0) : 0.0
 
-        // 1. Check persistent world haunts
-        let hi: uint = 0
-        while hi < this.haunts.length {
+        // 1. Check persistent world haunts via O(1) spatial bucket lookup
+        let cell = haunt_grid_coord(p.y) * HAUNT_GRID_DIM + haunt_grid_coord(p.x)
+        let ha = this.haunt_cell_start[cell].to(uint)
+        let hb = this.haunt_cell_start[cell + 1].to(uint)
+        let ci = ha
+        while ci < hb {
+            let hi = this.haunt_cell_items[ci].to(uint)
             let h = this.haunts.get(hi) ! break
-            if h.tier >= 1 && h.layer == p.layer {
+            if h.layer == p.layer {
                 let adx = h.ax - p.x
                 let ady = h.ay - p.y
                 if adx >= -240.0 && adx <= 240.0 && ady >= -210.0 && ady <= 210.0 {
@@ -1722,7 +1794,7 @@ class World {
                     }
                 }
             }
-            hi++
+            ci++
         }
 
         // 2. Check active Hell-Rift monsters (Layer 0)
@@ -1897,26 +1969,23 @@ class World {
                 p.heat -= cool * 0.05
                 if p.heat < 0.0 : p.heat = 0.0
             }
-            // Server-Authoritative On-Sight Monster Aggro: hunters draw aggro once engaged in hunting (not while spectral)
-            if p.active_hunter && tick >= p.knockout_until {
-                if is_in_sanctuary(p.x, p.y) {
-                    if p.ambient_cd < 18 : p.ambient_cd = 18
+            // Server-Authoritative On-Sight Monster Aggro (all players equally; skipped while spectral)
+            if tick >= p.knockout_until {
+                if p.ambient_cd > 0 {
+                    p.ambient_cd -= 1
+                } else if is_in_sanctuary(p.x, p.y) {
+                    p.ambient_cd = 18
                 } else {
                     let mtier, mx, my = this.find_aggro_monster(p, tick)
                     if mtier >= 1 {
-                        if p.ambient_cd > 0 {
-                            p.ambient_cd -= 1
-                        }
-                        if p.ambient_cd == 0 {
-                            if mtier == 1 : p.ambient_cd = 42
-                            else if mtier == 2 : p.ambient_cd = 34
-                            else if mtier == 3 : p.ambient_cd = 36
-                            else : p.ambient_cd = 32
-                            this.fire_tier_volley(p, mtier, mx, my)
-                        }
+                        if mtier == 1 : p.ambient_cd = 42
+                        else if mtier == 2 : p.ambient_cd = 34
+                        else if mtier == 3 : p.ambient_cd = 36
+                        else : p.ambient_cd = 32
+                        this.fire_tier_volley(p, mtier, mx, my)
                     } else {
-                        // No hostile monster in sight — give a short 0.65s reaction window when approaching the next one
-                        if p.ambient_cd < 13 : p.ambient_cd = 13
+                        // No hostile monster in sight — re-check in 0.65s
+                        p.ambient_cd = 13
                     }
                 }
             }
@@ -2199,9 +2268,15 @@ class World {
                     p.x = nx
                     p.y = ny
                 }
-                // Run server-authoritative combat & ambient aggro once a player engages in hunting
-                if p.active_hunter || p.tether_active || p.heat > 0.0 || p.hazards.length > 0 {
+                // Run server-authoritative combat & ambient aggro for all players equally (fast-path when cooldown ticking)
+                if p.tether_active || p.heat > 0.0 || p.hazards.length > 0 {
                     this.step_player_combat(p, tick)
+                } else if tick >= p.knockout_until {
+                    if p.ambient_cd > 0 {
+                        p.ambient_cd -= 1
+                    } else {
+                        this.step_player_combat(p, tick)
+                    }
                 }
                 // Slowly recharge shields when standing inside a Safe Zone
                 let max_hp = armor_max_hp(p.armor_lv)
@@ -2233,7 +2308,7 @@ class World {
                         let d2 = dx * dx + dy * dy
                         if d2 <= boss_notify_r2 {
                             this.boss_notify.append(p)
-                            if p.active_hunter && tick >= p.knockout_until && d2 <= boss_arena_r2 {
+                            if tick >= p.knockout_until && d2 <= boss_arena_r2 {
                                 this.boss_fighters.append(p)
                                 if d2 < boss_nearest_d2 {
                                     boss_nearest_d2 = d2

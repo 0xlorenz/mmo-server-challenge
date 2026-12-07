@@ -1,5 +1,5 @@
 // 100% pure safe Valk tamper-proof server-side progression persistence
-// - Zero overhead for bots (only human browser clients sending C_AUTH touch this store)
+// - Lazily accessed only when a client sends C_AUTH
 // - Stores only SHA-256 hashes of 256-bit random tokens (never raw tokens on disk)
 // - Atomic background disk saves on a dedicated thread so the 20 Hz game loop never blocks on I/O
 

@@ -179,10 +179,7 @@ fn parse_client_frame(op: u8, payload: local &[u8]) ClientMsg {
         let seq = slice_u32_le(payload, 0)
         let dx = slice_f32_le(payload, 4)
         let dy = slice_f32_le(payload, 8)
-        if !dx.is_finite() || !dy.is_finite() {
-            dx = 0.0
-            dy = 0.0
-        }
+        if !dx.is_finite() || !dy.is_finite() : return ClientMsg {}
         return ClientMsg { op: C_MOVE, seq: seq, dx: dx, dy: dy }
     }
     if op == C_USE {
