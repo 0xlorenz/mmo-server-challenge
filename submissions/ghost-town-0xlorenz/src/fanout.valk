@@ -12,8 +12,8 @@ use valk.sync
 use valk.thread
 
 value GSO_MAX_SEGS (45)
-value SEND_BATCH_CAP (32)
-value SEND_FLUSH_AT (26)
+value SEND_BATCH_CAP (64)
+value SEND_FLUSH_AT (58)
 value MAX_CHUNKS (6)
 value RETRY_BUDGET (24576)
 value SNAP_INIT_CAP (32768)

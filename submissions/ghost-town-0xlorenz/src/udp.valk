@@ -1,4 +1,4 @@
-// 100% pure safe Valk parallel UDP transport: 2 RX threads running 8 io_uring/epoll coroutines each!
+// 100% pure safe Valk parallel UDP transport: 2 paced RX threads sweeping 8 ports each (zero steady-state epoll!)
 
 use valk.core
 use valk.net
@@ -8,6 +8,8 @@ use valk.time
 
 value NUM_PORTS (16)
 value NUM_RX_THREADS (2)
+value RX_BATCH_CAP (512)
+value RX_PACE_NS (4_000_000)
 
 // UDP datagram kinds
 value K_HELLO (1)
@@ -353,18 +355,18 @@ class IoPortWorker {
         return (p == len, count)
     }
 
-    fn run() {
-        let batch = net.UdpRecvBatch.new(256, 2048)
-        while true {
-            // O(1) per-tick rate-limit reset (zero 30k-session HashMap walks!)
-            if this.flush_flag[0] != 0 {
-                this.flush_flag[0] = 0
-                this.cur_tick_gen += 1
-            }
+    fn poll_once(batch: net.UdpRecvBatch, now_ms: uint) uint {
+        // O(1) per-tick rate-limit reset (zero 30k-session HashMap walks!)
+        if this.flush_flag[0] != 0 {
+            this.flush_flag[0] = 0
+            this.cur_tick_gen += 1
+        }
 
+        let rx_total: uint = 0
+        while true {
             let n = this.sock.recv_batch(batch) !? 0
-            let now_ms = time.mono_ms()
             if n > 0 {
+                rx_total += n
                 let k: uint = 0
                 while k < n {
                     let is_v4, sin_addr, sin_port = batch.ipv4_peer(k)
@@ -374,47 +376,37 @@ class IoPortWorker {
                     k++
                 }
             }
+            // Socket drained when n < RX_BATCH_CAP — break without triggering a second recvmmsg -> EAGAIN -> epoll!
+            if n < RX_BATCH_CAP : break
+        }
 
-            // Sweep idle or worker-killed sessions every 500 ms sequentially (zero HashMap walk!)
-            if now_ms - this.last_sweep_ms >= 500 {
-                this.last_sweep_ms = now_ms
-                this.dead_buf.clear()
-                let si: uint = 0
-                let slen = this.session_arr.length
-                while si < slen {
-                    let sess = this.session_arr[si]
-                    if isset(sess) {
-                        if sess.sync[SYNC_KILL] != 0 || (now_ms - sess.last_rx_ms > IDLE_TIMEOUT_MS) {
-                            this.dead_buf.append(sess)
-                        }
+        // Sweep idle or worker-killed sessions every 500 ms sequentially (zero HashMap walk!)
+        if now_ms - this.last_sweep_ms >= 500 {
+            this.last_sweep_ms = now_ms
+            this.dead_buf.clear()
+            let si: uint = 0
+            let slen = this.session_arr.length
+            while si < slen {
+                let sess = this.session_arr[si]
+                if isset(sess) {
+                    if sess.sync[SYNC_KILL] != 0 || (now_ms - sess.last_rx_ms > IDLE_TIMEOUT_MS) {
+                        this.dead_buf.append(sess)
                     }
-                    si++
                 }
-                let di: uint = 0
-                while di < this.dead_buf.length {
-                    let sess = this.dead_buf.get(di) ! break
-                    this.close_session(sess, true)
-                    di++
-                }
+                si++
             }
-
-            // Publish local_inbox into shared per-port inbox
-            if this.local_inbox.length > 0 {
-                lock this.inbox_lock as box {
-                    let i: uint = 0
-                    while i < this.local_inbox.length {
-                        let ev = this.local_inbox.get(i) ! break
-                        box.events.append(ev)
-                        i++
-                    }
-                }
-                this.local_inbox.clear()
+            let di: uint = 0
+            while di < this.dead_buf.length {
+                let sess = this.dead_buf.get(di) ! break
+                this.close_session(sess, true)
+                di++
             }
         }
+        return rx_total
     }
 }
 
-// Main-thread handle to the 2 multiplexed RX threads (8 io_uring/epoll coroutines each across 16 ports!)
+// Main-thread handle to the 2 paced RX threads (8 ports each across 16 ports!)
 class UdpServerPool {
     inboxes: Array[core.Lock[IoInbox]] (.{})
     flush_flags: Array[atomic Array[u8]] (.{})
@@ -474,6 +466,7 @@ class UdpServerPool {
 
             thread.start(fn() {
                 let workers = Array[IoPortWorker]{}
+                let shared_inbox = Array[NetEvent].new(2048)
                 let k: uint = 0
                 let pidx = rx_id
                 while pidx < NUM_PORTS {
@@ -482,7 +475,7 @@ class UdpServerPool {
                     sock.set_receive_buffer(32 * 1024 * 1024) _
                     sock.set_send_buffer(32 * 1024 * 1024) _
                     sock.set_dont_fragment(true) _
-                    sock.read_timeout_ms = 20
+                    sock.read_timeout_ms = 1
 
                     let snd = sock.sender()
                     let hl = my_hl.get(k) ! panic("missing hl")
@@ -497,6 +490,7 @@ class UdpServerPool {
                         secret: sec
                         t0_ms: t0
                         last_sweep_ms: t0
+                        local_inbox: shared_inbox
                     })
                     pidx += NUM_RX_THREADS
                     k++
@@ -505,15 +499,32 @@ class UdpServerPool {
                 // All 8 ports on this RX thread are bound — signal main thread
                 ready_bar.wait() _
 
-                // Multiplex all 8 ports cooperatively on this single OS thread via io_uring/epoll!
-                let ci: uint = 1
-                while ci < workers.length {
-                    let w = workers.get(ci) ! break
-                    co w.run()
-                    ci++
+                // Paced batch sweep across all 8 ports: large recvmmsg bursts, 1 inbox lock per sweep, zero epoll wakeups at load!
+                let batch = net.UdpRecvBatch.new(RX_BATCH_CAP, 2048)
+                while true {
+                    let now_ms = time.mono_ms()
+                    let total_rx: uint = 0
+                    let wi: uint = 0
+                    while wi < workers.length {
+                        let w = workers.get(wi) ! break
+                        total_rx += w.poll_once(batch, now_ms)
+                        wi++
+                    }
+                    if shared_inbox.length > 0 {
+                        lock il as box {
+                            let ei: uint = 0
+                            while ei < shared_inbox.length {
+                                let ev = shared_inbox.get(ei) ! break
+                                box.events.append(ev)
+                                ei++
+                            }
+                        }
+                        shared_inbox.clear()
+                    }
+                    if total_rx > 0 {
+                        time.sleep_ns(RX_PACE_NS)
+                    }
                 }
-                let w0 = workers.get(0) ! return
-                w0.run()
             }) ! panic("Failed to spawn UDP RX thread")
             r++
         }
