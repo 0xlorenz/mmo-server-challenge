@@ -1129,13 +1129,14 @@ class World {
         this.next_id += 1
         let name = clean_name(raw_name, id)
 
-        // Spread spawns uniformly across the bottom 30% Southern Frontier (x=50..9950, y=7000..9950)
+        // Spread spawns uniformly across the non-aggressive Southern & Central Frontier (x=50..9950, y=3800..9950)
+        // Keeps new players clear of aggressive Northern Revenants/Lords (y <= 3650) while thinning stationary crowds
         let sx: f32 = 4150.0
         let sy: f32 = 8820.0
         let tries: uint = 0
         while tries < 32 {
             let cx = (50.0 + this.rng.draw_f64() * 9900.0).to(f32)
-            let cy = (7000.0 + this.rng.draw_f64() * 2950.0).to(f32)
+            let cy = (3800.0 + this.rng.draw_f64() * 6150.0).to(f32)
             if this.map.allowed_at(cx, cy, 0) {
                 sx = cx
                 sy = cy
@@ -2438,8 +2439,16 @@ class World {
                         s_unrel_len[i] = 0
                     }
 
-                    let cx = cell_coord(p.x)
-                    let cy = cell_coord(p.y)
+                    let cx: uint = 0
+                    if p.x > 0.0 {
+                        let t = (p.x / GRID_CELL).to(uint)
+                        cx = t >= GRID_DIM ? (GRID_DIM - 1) : t
+                    }
+                    let cy: uint = 0
+                    if p.y > 0.0 {
+                        let t = (p.y / GRID_CELL).to(uint)
+                        cy = t >= GRID_DIM ? (GRID_DIM - 1) : t
+                    }
                     let cell = cy * GRID_DIM + cx
                     scell[i] = cell.to(u32)
                     cc[cell] = cc[cell] + 1
@@ -2512,9 +2521,20 @@ class World {
 
                     // Store 13-byte STATE records in GRID ORDER for 100% sequential L1/bulk-memcpy streaming!
                     let roff = dst * STATE_RECORD_SIZE
-                    slice_wr_u32_le(g_recs, roff, pid)
-                    slice_wr_u32_le(g_recs, roff + 4, px.to_bits())
-                    slice_wr_u32_le(g_recs, roff + 8, py.to_bits())
+                    let xb = px.to_bits()
+                    let yb = py.to_bits()
+                    g_recs[roff] = (pid & 0xFF).to(u8)
+                    g_recs[roff + 1] = ((pid >> 8) & 0xFF).to(u8)
+                    g_recs[roff + 2] = ((pid >> 16) & 0xFF).to(u8)
+                    g_recs[roff + 3] = ((pid >> 24) & 0xFF).to(u8)
+                    g_recs[roff + 4] = (xb & 0xFF).to(u8)
+                    g_recs[roff + 5] = ((xb >> 8) & 0xFF).to(u8)
+                    g_recs[roff + 6] = ((xb >> 16) & 0xFF).to(u8)
+                    g_recs[roff + 7] = ((xb >> 24) & 0xFF).to(u8)
+                    g_recs[roff + 8] = (yb & 0xFF).to(u8)
+                    g_recs[roff + 9] = ((yb >> 8) & 0xFF).to(u8)
+                    g_recs[roff + 10] = ((yb >> 16) & 0xFF).to(u8)
+                    g_recs[roff + 11] = ((yb >> 24) & 0xFF).to(u8)
                     g_recs[roff + 12] = pflags
                 }
                 i++

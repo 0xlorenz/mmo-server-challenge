@@ -119,6 +119,11 @@ fn slice_f32_le(s: local &[u8], off: uint) f32 $inline {
     return f32.from_bits(slice_u32_le(s, off))
 }
 
+fn slice_wr_u16_le(dst: local mut &[u8], off: uint, v: u16) $inline {
+    dst[off] = (v & 0xFF).to(u8)
+    dst[off + 1] = ((v >> 8) & 0xFF).to(u8)
+}
+
 fn slice_wr_u32_le(dst: local mut &[u8], off: uint, v: u32) $inline {
     dst[off] = (v & 0xFF).to(u8)
     dst[off + 1] = ((v >> 8) & 0xFF).to(u8)

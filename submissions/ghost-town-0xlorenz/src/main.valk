@@ -122,8 +122,8 @@ fn main(args: Array[String]) {
 
         next_tick_ns += TICK_NS
         let now_after = time.mono_ns()
-        if now_after > next_tick_ns + TICK_NS * 2 {
-            next_tick_ns = now_after + TICK_NS
+        if now_after > next_tick_ns + TICK_NS * 40 {
+            next_tick_ns = now_after
         }
 
         let t0 = time.mono_ns()
