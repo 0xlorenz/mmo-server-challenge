@@ -1105,26 +1105,13 @@ class World {
         this.next_id += 1
         let name = clean_name(raw_name, id)
 
-        // Spread spawns organically across the wide Southern Frontier Belt (low-level Tier 0 Wisp zone)
-        // and the 4 Southern Starter Safe Havens so beginners always start in a safe area
+        // Spread spawns uniformly across the bottom 30% Southern Frontier (x=50..9950, y=7000..9950)
         let sx: f32 = 4150.0
         let sy: f32 = 8820.0
         let tries: uint = 0
         while tries < 32 {
-            let cx: f32 = 0.0
-            let cy: f32 = 0.0
-            if (this.rng.next() & 1) == 0 {
-                // Wide Southern Frontier meadows & trails (x=500..9500, y=7900..9500)
-                cx = (500.0 + this.rng.draw_f64() * 9000.0).to(f32)
-                cy = (7900.0 + this.rng.draw_f64() * 1600.0).to(f32)
-            } else {
-                // Around the 4 Southern Starter Safe Havens with generous 240m spread
-                let pidx = (this.rng.next() % NUM_START_ZONES.to(u64)).to(uint)
-                let ang = math.TAU * this.rng.draw_f64()
-                let dist = 45.0 + this.rng.draw_f64() * 240.0
-                cx = clamp_f32((portal_x(pidx).to(f64) + math.cos(ang) * dist).to(f32), 50.0, 9950.0)
-                cy = clamp_f32((portal_y(pidx).to(f64) + math.sin(ang) * dist).to(f32), 50.0, 9950.0)
-            }
+            let cx = (50.0 + this.rng.draw_f64() * 9900.0).to(f32)
+            let cy = (7000.0 + this.rng.draw_f64() * 2950.0).to(f32)
             if this.map.allowed_at(cx, cy, 0) {
                 sx = cx
                 sy = cy
@@ -2342,7 +2329,16 @@ class World {
         let pcur = this.port_cursor.view(0, NUM_PORTS)
 
         lock mut this.snap_lock as s {
+            // Clear only dirty fresh_head buckets from previous tick
+            let fi: uint = 0
+            while fi < s.fresh_bins_len {
+                s.fresh_head[s.fresh_bins[fi].to(uint)] = 0
+                fi++
+            }
+            s.fresh_bins_len = 0
+
             let s_alive = s.slot_alive.view(0, n)
+            let s_grid_idx = s.slot_grid_idx.view(0, n)
             let s_id = s.slot_id.view(0, n)
             let s_x = s.slot_x.view(0, n)
             let s_y = s.slot_y.view(0, n)
@@ -2354,7 +2350,13 @@ class World {
             let s_recv_next = s.slot_recv_next.view(0, n)
             let s_ev_off = s.slot_ev_off.view(0, n)
             let s_ev_len = s.slot_ev_len.view(0, n)
+            let s_join_tick = s.slot_join_tick.view(0, n)
+            let fhead_v = s.fresh_head.view(0, GRID_TOTAL)
+            let fnext_v = s.fresh_next.view(0, n)
+            let fbins_v = s.fresh_bins.view(0, s.fresh_bins.length)
 
+            let tick = this.tick
+            let fbins_len: uint = 0
             let players_v = this.players.view(0, n)
             let total_alive: uint = 0
             let i: uint = 0
@@ -2397,6 +2399,16 @@ class World {
                     scell[i] = cell.to(u32)
                     cc[cell] = cc[cell] + 1
 
+                    let jt = s_join_tick[i]
+                    if tick >= jt && (tick - jt) < 4 {
+                        if fhead_v[cell] == 0 {
+                            fbins_v[fbins_len] = cell.to(u32)
+                            fbins_len += 1
+                        }
+                        fnext_v[i] = fhead_v[cell]
+                        fhead_v[cell] = (i + 1).to(u32)
+                    }
+
                     let sk = s_sock[i].to(uint)
                     pc[sk] = pc[sk] + 1
                     total_alive += 1
@@ -2405,6 +2417,7 @@ class World {
                 }
                 i++
             }
+            s.fresh_bins_len = fbins_len
 
             let cstart = s.cell_start.view(0, GRID_TOTAL + 1)
             let sum: u32 = 0
@@ -2436,7 +2449,6 @@ class World {
             let g_recs = s.recs.view(0, total_alive * STATE_RECORD_SIZE)
             let p_slots = s.port_slots.view(0, total_alive)
 
-            let tick = this.tick
             i = 0
             while i < n {
                 if s_alive[i] != 0 {
@@ -2448,6 +2460,7 @@ class World {
                     let dst = cur[cell].to(uint)
                     cur[cell] = (dst + 1).to(u32)
 
+                    s_grid_idx[i] = dst.to(u32)
                     g_slots[dst] = i.to(u32)
                     g_px[dst] = px
                     g_py[dst] = py
@@ -2458,13 +2471,19 @@ class World {
                     slice_wr_u32_le(g_recs, roff + 4, px.to_bits())
                     slice_wr_u32_le(g_recs, roff + 8, py.to_bits())
                     g_recs[roff + 12] = pflags
-
-                    let sk = s_sock[i].to(uint)
-                    let pdst = pcur[sk].to(uint)
-                    pcur[sk] = (pdst + 1).to(u32)
-                    p_slots[pdst] = i.to(u32)
                 }
                 i++
+            }
+
+            // Populate port_slots in SPATIAL CELL ORDER so consecutive viewers reuse the exact same L1/L2 cache lines!
+            let gi: uint = 0
+            while gi < total_alive {
+                let slot = g_slots[gi]
+                let sk = s_sock[slot.to(uint)].to(uint)
+                let pdst = pcur[sk].to(uint)
+                pcur[sk] = (pdst + 1).to(u32)
+                p_slots[pdst] = slot
+                gi++
             }
 
             let blen = this.bcast.length

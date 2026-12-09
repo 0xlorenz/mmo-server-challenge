@@ -11,7 +11,8 @@ use valk.net
 use valk.sync
 use valk.thread
 
-value GSO_MAX_SEGS (40)
+value GSO_MAX_SEGS (45)
+value RETRY_BUDGET (24576)
 value SNAP_INIT_CAP (32768)
 
 // Flat 16-byte hot metadata per slot (4 players per cache line — lets 75% near-ticks bypass WorkerSlot completely!)
@@ -90,11 +91,17 @@ class FanSnapshot {
     // recs is stored in GRID ORDER (k * 13) for 100% sequential L1/bulk-memcpy streaming!
     recs: Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP * STATE_RECORD_SIZE })
 
-    // Per-port live slot partitions for zero-contention socket-owned fan-out
+    // Per-port live slot partitions in SPATIAL CELL ORDER for zero-contention socket-owned fan-out
     port_start: Array[u32] (Array[u32]{ 0 x NUM_PORTS + 1 })
     port_slots: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
 
+    fresh_head: Array[u32] (Array[u32]{ 0 x GRID_TOTAL })
+    fresh_next: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
+    fresh_bins: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
+    fresh_bins_len: uint (0)
+
     slot_alive: Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP })
+    slot_grid_idx: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
     slot_id: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
     slot_x: Array[f32] (Array[f32]{ 0.0 x SNAP_INIT_CAP })
     slot_y: Array[f32] (Array[f32]{ 0.0 x SNAP_INIT_CAP })
@@ -128,6 +135,7 @@ class FanSnapshot {
         while cap < needed : cap *= 2
         while this.slot_alive.length < cap {
             this.slot_alive.append(0)
+            this.slot_grid_idx.append(0)
             this.slot_id.append(0)
             this.slot_x.append(0.0)
             this.slot_y.append(0.0)
@@ -147,6 +155,8 @@ class FanSnapshot {
             this.slot_chat_off.append(0)
             this.slot_chat_len.append(0)
             this.slot_join_tick.append(0)
+            this.fresh_next.append(0)
+            this.fresh_bins.append(0)
         }
         let need_names = cap * NAME_STRIDE
         while this.all_names.length < need_names : this.all_names.append(0)
@@ -390,14 +400,17 @@ class WorkerLocal {
         nrel = 0
         segs = 1
 
-        // 1. Pack due reliable messages straight from ws.rel_buf (skip completely when out_bytes == 0!)
+        // 1. Pack due reliable messages straight from ws.rel_buf (fresh always sent; retries capped by RETRY_BUDGET!)
         if ws.out_bytes > 0 {
+            let retry_rem: uint = RETRY_BUDGET
             let oi = ws.rel_head
             let olen = ws.rel_metas.length
             while oi < olen {
                 let m = ws.rel_metas[oi]
-                if m.sent_tick == NEVER_TICK || (tick - m.sent_tick) >= RESEND_TICKS {
-                    let blen = m.len.to(uint)
+                let fresh = m.sent_tick == NEVER_TICK
+                let blen = m.len.to(uint)
+                if fresh || ((tick - m.sent_tick) >= RESEND_TICKS && (REL_HDR + blen) <= retry_rem) {
+                    if !fresh : retry_rem -= (REL_HDR + blen)
                     let used = buf.length - seg_start
                     let room = DGRAM_MAX - used
                     if REL_HDR + blen > room && used > DATA_HDR {
@@ -695,6 +708,17 @@ fn push_run_span(send_starts_v: local mut &[u32], send_lens_v: local mut &[u32],
     return n_runs + 1
 }
 
+fn push_run_except_self(send_starts_v: local mut &[u32], send_lens_v: local mut &[u32], n_runs: uint, first: uint, stop: uint, own: uint) (uint, uint) $inline {
+    if own >= first && own < stop {
+        let nr = n_runs
+        if own > first : nr = push_run_span(send_starts_v, send_lens_v, nr, first.to(u32), (own - first).to(u32))
+        if own + 1 < stop : nr = push_run_span(send_starts_v, send_lens_v, nr, (own + 1).to(u32), (stop - own - 1).to(u32))
+        return (nr, stop - first - 1)
+    }
+    let cnt = stop - first
+    return (push_run_span(send_starts_v, send_lens_v, n_runs, first.to(u32), cnt.to(u32)), cnt)
+}
+
 // Process a single viewer slot v (called from both port-partitioned and strided worker loops!)
 fn process_viewer(
     v: uint,
@@ -707,6 +731,9 @@ fn process_viewer(
     grid_slots_v: local &[u32],
     grid_px_v: local &[f32],
     grid_py_v: local &[f32],
+    fresh_head_v: local &[u32],
+    fresh_next_v: local &[u32],
+    s_grid_idx_v: local &[u32],
     s_id_v: local &[u32],
     s_x_v: local &[f32],
     s_y_v: local &[f32],
@@ -1149,8 +1176,8 @@ fn process_viewer(
 
     // FAST NEAR-ONLY TICK (75% of all ticks!):
     // - 9.6x smaller scan area (r = 50 vs r = 155)
-    // - ZERO stamp touches, ZERO ws.vis walks, ZERO S_LEAVE, AND ZERO WorkerSlot dereferences!
-    let vu32 = v.to(u32)
+    // - O(1) interior spans run 100% of the time (even on viewer's own row AND during ramps/churn via fresh_head!)
+    let own = s_grid_idx_v[v].to(uint)
     let last_full = sh.last_full
     let need_join_check = max_join_tick > last_full
 
@@ -1170,36 +1197,34 @@ fn process_viewer(
                 let x1 = cell_coord(vx + w)
                 let row = gy * GRID_DIM
 
-                // Check interior x-span for r_near = 50.0 (only used when !need_join_check and gy != vcy)
+                // Compute interior x-span for r_near = 50.0 (ALWAYS active — even on gy == vcy and during ramps!)
                 let has_in = false
                 let ix0: uint = 0
                 let ix1: uint = 0
-                if !need_join_check && gy != vcy {
-                    let dfa = vy >= top ? (vy - top) : (top - vy)
-                    let dfb = vy >= bot ? (vy - bot) : (bot - vy)
-                    let dy_far = dfa > dfb ? dfa : dfb
-                    let dy_far_sq = dy_far * dy_far
-                    if dy_far_sq < r_near_sq {
-                        let w_in = math.sqrt((r_near_sq - dy_far_sq).to(f64)).to(f32) - 0.05
-                        if w_in > GRID_CELL {
-                            let lx = vx - w_in
-                            ix0 = lx <= 0.0 ? 0 : ((lx / GRID_CELL).to(uint) + 1)
-                            let rx = vx + w_in
-                            if rx >= WORLD_SIZE {
-                                ix1 = GRID_DIM - 1
+                let dfa = vy >= top ? (vy - top) : (top - vy)
+                let dfb = vy >= bot ? (vy - bot) : (bot - vy)
+                let dy_far = dfa > dfb ? dfa : dfb
+                let dy_far_sq = dy_far * dy_far
+                if dy_far_sq < r_near_sq {
+                    let w_in = math.sqrt((r_near_sq - dy_far_sq).to(f64)).to(f32) - 0.05
+                    if w_in > GRID_CELL {
+                        let lx = vx - w_in
+                        ix0 = lx <= 0.0 ? 0 : ((lx / GRID_CELL).to(uint) + 1)
+                        let rx = vx + w_in
+                        if rx >= WORLD_SIZE {
+                            ix1 = GRID_DIM - 1
+                            has_in = true
+                        } else {
+                            let rc = (rx / GRID_CELL).to(uint)
+                            if rc > 0 {
+                                ix1 = rc - 1
                                 has_in = true
-                            } else {
-                                let rc = (rx / GRID_CELL).to(uint)
-                                if rc > 0 {
-                                    ix1 = rc - 1
-                                    has_in = true
-                                }
                             }
-                            if has_in {
-                                if ix0 < x0 : ix0 = x0
-                                if ix1 > x1 : ix1 = x1
-                                if ix0 > ix1 : has_in = false
-                            }
+                        }
+                        if has_in {
+                            if ix0 < x0 : ix0 = x0
+                            if ix1 > x1 : ix1 = x1
+                            if ix0 > ix1 : has_in = false
                         }
                     }
                 }
@@ -1210,32 +1235,36 @@ fn process_viewer(
                     let lb = cell_start_v[row + ix0].to(uint)
                     let k = la
                     while k < lb {
-                        let dx = grid_px_v[k] - vx
-                        let dy = grid_py_v[k] - vy
-                        if dx * dx + dy * dy <= r_near_sq {
-                            n_runs = push_run_one(send_starts_v, send_lens_v, n_runs, k.to(u32))
-                            total_sends += 1
+                        if k != own {
+                            let dx = grid_px_v[k] - vx
+                            let dy = grid_py_v[k] - vy
+                            if dx * dx + dy * dy <= r_near_sq {
+                                n_runs = push_run_one(send_starts_v, send_lens_v, n_runs, k.to(u32))
+                                total_sends += 1
+                            }
                         }
                         k++
                     }
-                    // O(1) Interior span! ZERO loop over players!
+                    // O(1) Interior span! ZERO loop over players (even on viewer's own cell)!
                     let ia = cell_start_v[row + ix0].to(uint)
                     let ib = cell_start_v[row + ix1 + 1].to(uint)
                     if ib > ia {
-                        let cnt = ib - ia
-                        n_runs = push_run_span(send_starts_v, send_lens_v, n_runs, ia.to(u32), cnt.to(u32))
-                        total_sends += cnt
+                        let nr, added = push_run_except_self(send_starts_v, send_lens_v, n_runs, ia, ib, own)
+                        n_runs = nr
+                        total_sends += added
                     }
                     // Right cap
                     let ra = cell_start_v[row + ix1 + 1].to(uint)
                     let rb = cell_start_v[row + x1 + 1].to(uint)
                     k = ra
                     while k < rb {
-                        let dx = grid_px_v[k] - vx
-                        let dy = grid_py_v[k] - vy
-                        if dx * dx + dy * dy <= r_near_sq {
-                            n_runs = push_run_one(send_starts_v, send_lens_v, n_runs, k.to(u32))
-                            total_sends += 1
+                        if k != own {
+                            let dx = grid_px_v[k] - vx
+                            let dy = grid_py_v[k] - vy
+                            if dx * dx + dy * dy <= r_near_sq {
+                                n_runs = push_run_one(send_starts_v, send_lens_v, n_runs, k.to(u32))
+                                total_sends += 1
+                            }
                         }
                         k++
                     }
@@ -1243,35 +1272,37 @@ fn process_viewer(
                     let a = cell_start_v[row + x0].to(uint)
                     let b = cell_start_v[row + x1 + 1].to(uint)
                     let k = a
-                    if !need_join_check {
-                        while k < b {
+                    while k < b {
+                        if k != own {
                             let dx = grid_px_v[k] - vx
                             let dy = grid_py_v[k] - vy
                             if dx * dx + dy * dy <= r_near_sq {
-                                if grid_slots_v[k] != vu32 {
-                                    n_runs = push_run_one(send_starts_v, send_lens_v, n_runs, k.to(u32))
-                                    total_sends += 1
+                                n_runs = push_run_one(send_starts_v, send_lens_v, n_runs, k.to(u32))
+                                total_sends += 1
+                            }
+                        }
+                        k++
+                    }
+                }
+
+                // Check ONLY newly-joined players in this row's cells via fresh_head!
+                if need_join_check {
+                    let fgx = x0
+                    while fgx <= x1 {
+                        let flink = fresh_head_v[row + fgx]
+                        while flink != 0 {
+                            let q = (flink - 1).to(uint)
+                            if q != v && s_join_tick_v[q] > last_full {
+                                let fdx = s_x_v[q] - vx
+                                let fdy = s_y_v[q] - vy
+                                if fdx * fdx + fdy * fdy <= r_near_sq {
+                                    enters_v[ne] = q.to(u32)
+                                    ne += 1
                                 }
                             }
-                            k++
+                            flink = fresh_next_v[q]
                         }
-                    } else {
-                        while k < b {
-                            let dx = grid_px_v[k] - vx
-                            let dy = grid_py_v[k] - vy
-                            if dx * dx + dy * dy <= r_near_sq {
-                                let q = grid_slots_v[k]
-                                if q != vu32 {
-                                    n_runs = push_run_one(send_starts_v, send_lens_v, n_runs, k.to(u32))
-                                    total_sends += 1
-                                    if s_join_tick_v[q.to(uint)] > last_full {
-                                        enters_v[ne] = q
-                                        ne += 1
-                                    }
-                                }
-                            }
-                            k++
-                        }
+                        fgx++
                     }
                 }
             }
@@ -1389,11 +1420,14 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
         let grid_slots_v = snap.grid_slots.view(0, total_alive)
         let grid_px_v = snap.grid_px.view(0, total_alive)
         let grid_py_v = snap.grid_py.view(0, total_alive)
+        let fresh_head_v = snap.fresh_head.view(0, GRID_TOTAL)
+        let fresh_next_v = snap.fresh_next.view(0, n)
         let port_start_v = snap.port_start.view(0, NUM_PORTS + 1)
         let port_slots_v = snap.port_slots.view(0, total_alive)
         let recs_slice = snap.recs.view(0, total_alive * STATE_RECORD_SIZE)
 
         let s_alive_v = snap.slot_alive.view(0, n)
+        let s_grid_idx_v = snap.slot_grid_idx.view(0, n)
         let s_id_v = snap.slot_id.view(0, n)
         let s_x_v = snap.slot_x.view(0, n)
         let s_y_v = snap.slot_y.view(0, n)
@@ -1449,6 +1483,9 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
                         grid_slots_v,
                         grid_px_v,
                         grid_py_v,
+                        fresh_head_v,
+                        fresh_next_v,
+                        s_grid_idx_v,
                         s_id_v,
                         s_x_v,
                         s_y_v,
@@ -1516,6 +1553,9 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
                         grid_slots_v,
                         grid_px_v,
                         grid_py_v,
+                        fresh_head_v,
+                        fresh_next_v,
+                        s_grid_idx_v,
                         s_id_v,
                         s_x_v,
                         s_y_v,

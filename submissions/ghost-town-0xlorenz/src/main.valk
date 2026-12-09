@@ -9,11 +9,12 @@ fn main(args: Array[String]) {
     let terrain_path = "terrain.txt"
     let accounts_path = "data/accounts.bin"
     let cpus = core.cpu_thread_count()
-    // Pick exclusive zero-contention UDP socket worker count (divides NUM_PORTS = 16)
+    // Pick exclusive zero-contention UDP socket worker count (divides NUM_PORTS = 16, avoids oversubscription on 8 vCPU)
     let threads: uint = 1
-    if cpus >= 8 : threads = 16
-    else if cpus >= 4 : threads = 8
-    else if cpus >= 2 : threads = 4
+    if cpus >= 16 : threads = 16
+    else if cpus >= 8 : threads = 8
+    else if cpus >= 4 : threads = 4
+    else if cpus >= 2 : threads = 2
 
     let env_port = core.getenv("PORT") !? ""
     if !env_port.is_empty() {
