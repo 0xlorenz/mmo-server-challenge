@@ -1,6 +1,7 @@
 // 100% pure safe Valk Ghost Town world simulation, active capture, hazards, upgrades, and spatial grid
 
 use valk.math
+use valk.mem
 use valk.time
 
 value GRID_CELL (25.0)
@@ -28,6 +29,7 @@ struct DelayedFree {
 
 value PORTAL_INTERACT_R (180.0)
 value PORTAL_SANCTUARY_R (180.0)
+value PROVOKE_TICKS (600) // 30s at 20 Hz: Shades (tier 1) & Banshees (tier 2) aggro only if player attacked recently
 value BEAM_DURATION_TICKS (14)
 value CHAT_COOLDOWN_TICKS (40)
 value FEED_COOLDOWN_TICKS (200)
@@ -661,6 +663,7 @@ class Player {
     trap_until: u32 (0)
     invuln_until: u32 (0)
     knockout_until: u32 (0)
+    provoked_until: u32 (0)
     next_regen_tick: u32 (0)
     chat_ready_tick: u32 (0)
 
@@ -678,6 +681,7 @@ class Player {
     captured_haunts: Array[CapturedHaunt] (.{})
 
     events: ByteBuffer (.new(128))
+    unrel: ByteBuffer (.new(0))
 
     fn compute_flags(tick: u32) u8 $inline {
         let f: u8 = 0
@@ -742,6 +746,8 @@ class World {
     haunts: Array[WorldHaunt] (.{})
     haunt_cell_start: Array[u32] (Array[u32]{ 0 x HAUNT_GRID_TOTAL + 1 })
     haunt_cell_items: Array[u16] (.{})
+    haunt_hi_cell_start: Array[u32] (Array[u32]{ 0 x HAUNT_GRID_TOTAL + 1 })
+    haunt_hi_cell_items: Array[u16] (.{})
     last_feed_tick: u32 (0)
     no_death: bool (false)
     accounts: AccountStore
@@ -784,6 +790,7 @@ class World {
     slot_kill: atomic Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP })
     any_kill: atomic Array[u8] (Array[u8]{ 0 })
     all_events_len: uint (0)
+    all_unrel_len: uint (0)
     all_chats_len: uint (0)
     has_chats: bool (false)
 
@@ -819,10 +826,12 @@ class World {
 
     fn build_haunt_grid() {
         let counts = Array[u32]{ 0 x HAUNT_GRID_TOTAL }
+        let hi_counts = Array[u32]{ 0 x HAUNT_GRID_TOTAL }
         let hi: uint = 0
         while hi < this.haunts.length {
             let h = this.haunts.get(hi) ! break
             if h.tier >= 1 {
+                let is_hi = h.tier >= 3
                 let x0 = haunt_grid_coord(h.ax - 240.0)
                 let x1 = haunt_grid_coord(h.ax + 240.0)
                 let y0 = haunt_grid_coord(h.ay - 210.0)
@@ -833,6 +842,7 @@ class World {
                     let gx = x0
                     while gx <= x1 {
                         counts[row + gx] = counts[row + gx] + 1
+                        if is_hi : hi_counts[row + gx] = hi_counts[row + gx] + 1
                         gx++
                     }
                     gy++
@@ -841,20 +851,28 @@ class World {
             hi++
         }
         let cursor = Array[u32]{ 0 x HAUNT_GRID_TOTAL }
+        let hi_cursor = Array[u32]{ 0 x HAUNT_GRID_TOTAL }
         let sum: u32 = 0
+        let hi_sum: u32 = 0
         let c: uint = 0
         while c < HAUNT_GRID_TOTAL {
             this.haunt_cell_start[c] = sum
             cursor[c] = sum
             sum += counts[c]
+            this.haunt_hi_cell_start[c] = hi_sum
+            hi_cursor[c] = hi_sum
+            hi_sum += hi_counts[c]
             c++
         }
         this.haunt_cell_start[HAUNT_GRID_TOTAL] = sum
         this.haunt_cell_items = Array[u16]{ 0 x sum.to(uint) }
+        this.haunt_hi_cell_start[HAUNT_GRID_TOTAL] = hi_sum
+        this.haunt_hi_cell_items = Array[u16]{ 0 x hi_sum.to(uint) }
         hi = 0
         while hi < this.haunts.length {
             let h = this.haunts.get(hi) ! break
             if h.tier >= 1 {
+                let is_hi = h.tier >= 3
                 let x0 = haunt_grid_coord(h.ax - 240.0)
                 let x1 = haunt_grid_coord(h.ax + 240.0)
                 let y0 = haunt_grid_coord(h.ay - 210.0)
@@ -868,6 +886,11 @@ class World {
                         let pos = cursor[cell]
                         cursor[cell] = pos + 1
                         this.haunt_cell_items[pos.to(uint)] = hi.to(u16)
+                        if is_hi {
+                            let hpos = hi_cursor[cell]
+                            hi_cursor[cell] = hpos + 1
+                            this.haunt_hi_cell_items[hpos.to(uint)] = hi.to(u16)
+                        }
                         gx++
                     }
                     gy++
@@ -995,7 +1018,8 @@ class World {
 
     fn drain_net(udp: UdpServerPool) {
         let p_idx: uint = 0
-        while p_idx < NUM_PORTS {
+        let n_inboxes = udp.inboxes.length
+        while p_idx < n_inboxes {
             let il = udp.inboxes.get(p_idx) ! break
             this.drain_buf.clear()
             lock il as box {
@@ -1284,6 +1308,7 @@ class World {
                 p.tether_haunt_id = BOSS_HAUNT_ID
                 p.tether_x = this.boss_x
                 p.tether_y = this.boss_y
+                p.provoked_until = this.tick + PROVOKE_TICKS
                 return
             }
             if tier > 4 {
@@ -1339,6 +1364,7 @@ class World {
             p.tether_haunt_id = ev.seq
             p.tether_x = gx
             p.tether_y = gy
+            p.provoked_until = this.tick + PROVOKE_TICKS
             if !same_ghost {
                 p.tether_progress = 0.0
                 if p.atk_cd < 12 : p.atk_cd = 12
@@ -1362,6 +1388,7 @@ class World {
             p.trap_y = p.y
             p.trap_until = this.tick + 90
             p.trap_ready_tick = this.tick + trap_cooldown_ticks(p.trap_lv)
+            p.provoked_until = this.tick + PROVOKE_TICKS
             p.send_profile(PROF_TRAP_OK, trap_cooldown_ticks(p.trap_lv))
             return
         }
@@ -1580,13 +1607,13 @@ class World {
         let vx = (math.cos(ang) * speed.to(f64)).to(f32)
         let vy = (math.sin(ang) * speed.to(f64)).to(f32)
         p.hazards.append(ServerHazard { kind: 0, x: x, y: y, vx: vx, vy: vy, r: r, ttl: ttl })
-        write_hazard(p.events, 0, x, y, vx, vy, r.to(u8))
+        write_hazard(p.unrel, 0, x, y, vx, vy, r.to(u8))
     }
 
     fn spawn_ring(p: Player, x: f32, y: f32, r: f32, telegraph_ticks: u16, color_id: u8) {
         if p.hazards.length >= 24 : return
         p.hazards.append(ServerHazard { kind: 1, x: x, y: y, r: r, ttl: telegraph_ticks })
-        write_hazard(p.events, 1, x, y, r, telegraph_ticks.to(f32) * 0.05, color_id)
+        write_hazard(p.unrel, 1, x, y, r, telegraph_ticks.to(f32) * 0.05, color_id)
     }
 
     fn damage_player(p: Player) {
@@ -1607,6 +1634,7 @@ class World {
         p.hp = armor_max_hp(p.armor_lv)
         p.knockout_until = this.tick + KNOCKOUT_TICKS
         p.invuln_until = this.tick + KNOCKOUT_TICKS
+        p.provoked_until = 0
         p.tether_active = false
         p.tether_progress = 0.0
         p.tether_haunt_id = 0xFFFF
@@ -1733,9 +1761,13 @@ class World {
         p.captured_haunts.append(CapturedHaunt { id: hid, respawn_tick: respawn_tick })
     }
 
-    // Find the nearest real, alive, ON-SCREEN hostile monster (tier >= 1) in sight range!
+    // Find the nearest real, alive, ON-SCREEN hostile monster in sight range!
+    // Wisps (tier 0) never attack; Shades (tier 1) & Banshees (tier 2) attack only if the player attacked in the last 30s;
+    // Revenants (tier 3) & Abyssal Lords (tier 4) are always aggressive on sight.
     // Vertical clamp |gy - p.y| <= 128m guarantees the shooter is always visible at ZOOM=2.35!
     fn find_aggro_monster(p: Player, tick: u32) (u8, f32, f32) {
+        let provoked = tick < p.provoked_until
+        let min_tier: u8 = provoked ? 1 : 3
         let best_tier: u8 = 0
         let best_x: f32 = 0.0
         let best_y: f32 = 0.0
@@ -1744,13 +1776,13 @@ class World {
         let has_trap = p.trap_lv > 0 && tick < p.trap_until
         let trap_r2 = has_trap ? (trap_rad(p.trap_lv) + 36.0) * (trap_rad(p.trap_lv) + 36.0) : 0.0
 
-        // 1. Check persistent world haunts via O(1) spatial bucket lookup
+        // 1. Check persistent world haunts via O(1) spatial bucket lookup (tier >= 3 fast-grid when unprovoked!)
         let cell = haunt_grid_coord(p.y) * HAUNT_GRID_DIM + haunt_grid_coord(p.x)
-        let ha = this.haunt_cell_start[cell].to(uint)
-        let hb = this.haunt_cell_start[cell + 1].to(uint)
+        let ha = provoked ? this.haunt_cell_start[cell].to(uint) : this.haunt_hi_cell_start[cell].to(uint)
+        let hb = provoked ? this.haunt_cell_start[cell + 1].to(uint) : this.haunt_hi_cell_start[cell + 1].to(uint)
         let ci = ha
         while ci < hb {
-            let hi = this.haunt_cell_items[ci].to(uint)
+            let hi = (provoked ? this.haunt_cell_items[ci] : this.haunt_hi_cell_items[ci]).to(uint)
             let h = this.haunts.get(hi) ! break
             if h.layer == p.layer {
                 let adx = h.ax - p.x
@@ -1784,9 +1816,9 @@ class World {
             ci++
         }
 
-        // 2. Check active Hell-Rift monsters (Layer 0)
+        // 2. Check active Hell-Rift monsters (Layer 0; Rift 0 only spawns tiers 0..1 so skip when unprovoked)
         if p.layer == 0 {
-            let ri: uint = 0
+            let ri: uint = provoked ? 0 : 1
             while ri < this.rifts.length {
                 let rf = this.rifts.get(ri) ! break
                 let rdx = rf.x - p.x
@@ -1798,7 +1830,7 @@ class World {
                         let rid: u32 = 10000 + (ri * 16 + si).to(u32)
                         if !this.is_haunt_captured(p, rid, tick) {
                             let tier = rift_monster_tier(ri, si)
-                            if tier >= 1 {
+                            if tier >= min_tier {
                                 let gx, gy = rift_monster_pos(rf, ri, si, tick)
                                 let dy = gy - p.y
                                 if dy >= -128.0 && dy <= 128.0 {
@@ -1845,6 +1877,7 @@ class World {
                     p.tether_haunt_id = 0xFFFF
                 } else {
                     p.beam_until = tick + 4
+                    p.provoked_until = tick + PROVOKE_TICKS
                     p.tether_x = this.boss_x
                     p.tether_y = this.boss_y
 
@@ -1880,6 +1913,7 @@ class World {
                     p.tether_progress = 0.0
                 } else {
                     p.beam_until = tick + 4
+                    p.provoked_until = tick + PROVOKE_TICKS
 
                     // Build Pack Heat on server (cannot bypass Overheat!)
                     let cool_factor: f32 = 1.0 - p.cooler_lv.to(f32) * 0.13
@@ -2056,7 +2090,7 @@ class World {
         let i: uint = 0
         while i < notify.length {
             let pl = notify.get(i) ! break
-            write_hazard(pl.events, 0, x, y, vx, vy, r.to(u8))
+            write_hazard(pl.unrel, 0, x, y, vx, vy, r.to(u8))
             i++
         }
     }
@@ -2067,7 +2101,7 @@ class World {
         let i: uint = 0
         while i < notify.length {
             let pl = notify.get(i) ! break
-            write_hazard(pl.events, 1, x, y, r, telegraph_ticks.to(f32) * 0.05, color_id)
+            write_hazard(pl.unrel, 1, x, y, r, telegraph_ticks.to(f32) * 0.05, color_id)
             i++
         }
     }
@@ -2319,6 +2353,7 @@ class World {
         this.ensure_slot_arrays(n)
         while this.slot_cell.length < n : this.slot_cell.append(0)
         this.all_events_len = 0
+        this.all_unrel_len = 0
         this.cell_count.set_all(0)
         this.port_count.set_all(0)
 
@@ -2350,6 +2385,8 @@ class World {
             let s_recv_next = s.slot_recv_next.view(0, n)
             let s_ev_off = s.slot_ev_off.view(0, n)
             let s_ev_len = s.slot_ev_len.view(0, n)
+            let s_unrel_off = s.slot_unrel_off.view(0, n)
+            let s_unrel_len = s.slot_unrel_len.view(0, n)
             let s_join_tick = s.slot_join_tick.view(0, n)
             let fhead_v = s.fresh_head.view(0, GRID_TOTAL)
             let fnext_v = s.fresh_next.view(0, n)
@@ -2377,13 +2414,7 @@ class World {
                     if ev_len > 0 {
                         let ev_off = this.all_events_len
                         while s.all_events.length < ev_off + ev_len : s.all_events.append(0)
-                        let ev_dst = s.all_events.view(ev_off, ev_len)
-                        let ev_src = p.events.view(0, ev_len)
-                        let ej: uint = 0
-                        while ej < ev_len {
-                            ev_dst[ej] = ev_src[ej]
-                            ej++
-                        }
+                        mem.copy(p.events.view(0, ev_len), s.all_events.view(ev_off, ev_len))
                         s_ev_off[i] = ev_off
                         s_ev_len[i] = ev_len
                         this.all_events_len = ev_off + ev_len
@@ -2391,6 +2422,20 @@ class World {
                     } else {
                         s_ev_off[i] = 0
                         s_ev_len[i] = 0
+                    }
+
+                    let ur_len = p.unrel.length
+                    if ur_len > 0 {
+                        let ur_off = this.all_unrel_len
+                        while s.all_unrel.length < ur_off + ur_len : s.all_unrel.append(0)
+                        mem.copy(p.unrel.view(0, ur_len), s.all_unrel.view(ur_off, ur_len))
+                        s_unrel_off[i] = ur_off
+                        s_unrel_len[i] = ur_len
+                        this.all_unrel_len = ur_off + ur_len
+                        p.unrel.clear()
+                    } else {
+                        s_unrel_off[i] = 0
+                        s_unrel_len[i] = 0
                     }
 
                     let cx = cell_coord(p.x)

@@ -1,4 +1,4 @@
-// 100% pure safe Valk parallel UDP transport: 16 IO receive threads using valk.net.UdpServer.recv_batch
+// 100% pure safe Valk parallel UDP transport: 2 RX threads running 8 io_uring/epoll coroutines each!
 
 use valk.core
 use valk.net
@@ -7,6 +7,7 @@ use valk.thread
 use valk.time
 
 value NUM_PORTS (16)
+value NUM_RX_THREADS (2)
 
 // UDP datagram kinds
 value K_HELLO (1)
@@ -413,7 +414,7 @@ class IoPortWorker {
     }
 }
 
-// Main-thread handle to all 16 parallel UDP IO threads
+// Main-thread handle to the 2 multiplexed RX threads (8 io_uring/epoll coroutines each across 16 ports!)
 class UdpServerPool {
     inboxes: Array[core.Lock[IoInbox]] (.{})
     flush_flags: Array[atomic Array[u8]] (.{})
@@ -423,49 +424,101 @@ class UdpServerPool {
         let pool = UdpServerPool {}
         let secret: u64 = time.mono_ns().to(u64) ^ 0x9E3779B97F4A7C15
         let t0_ms = time.mono_ms()
-        let ready_bar: atomic sync.Barrier = sync.Barrier.new(NUM_PORTS + 1) ! panic("io barrier init failed")
+        let ready_bar: atomic sync.Barrier = sync.Barrier.new(NUM_RX_THREADS + 1) ! panic("io barrier init failed")
         let holder_locks = Array[core.Lock[SenderHolder]]{}
+
+        let r: uint = 0
+        while r < NUM_RX_THREADS {
+            let il = core.Lock[IoInbox].new(IoInbox {}) ! panic("inbox lock init failed")
+            pool.inboxes.append(il)
+            r++
+        }
 
         let i: uint = 0
         while i < NUM_PORTS {
-            let il = core.Lock[IoInbox].new(IoInbox {}) ! panic("inbox lock init failed")
             let ff: atomic Array[u8] = Array[u8]{ 0 }
             let hl = core.Lock[SenderHolder].new(SenderHolder {}) ! panic("sender lock init failed")
-            pool.inboxes.append(il)
             pool.flush_flags.append(ff)
             holder_locks.append(hl)
-
-            let idx = i
-            let port = (base_port.to(uint) + i).to(u16)
-            let host = bind_host
-            let sec = secret
-            let t0 = t0_ms
-            thread.start(fn() {
-                let sock = net.udp_server(host, port) ! panic("Failed to bind UDP port " + port)
-                sock.set_receive_buffer(32 * 1024 * 1024) _
-                sock.set_send_buffer(32 * 1024 * 1024) _
-                sock.set_dont_fragment(true) _
-                sock.read_timeout_ms = 20
-
-                let snd = sock.sender()
-                lock hl as h : h.sender = snd
-                ready_bar.wait() _
-
-                let worker = IoPortWorker {
-                    sock_idx: idx
-                    sock: sock
-                    inbox_lock: il
-                    flush_flag: ff
-                    secret: sec
-                    t0_ms: t0
-                    last_sweep_ms: t0
-                }
-                worker.run()
-            }) ! panic("Failed to spawn UDP IO thread")
             i++
         }
 
-        // Wait until all 16 ports are bound and ready
+        r = 0
+        while r < NUM_RX_THREADS {
+            let rx_id = r
+            let il = pool.inboxes.get(rx_id) ! panic("missing rx inbox")
+            let host = bind_host
+            let bp = base_port
+            let sec = secret
+            let t0 = t0_ms
+
+            let ff0 = pool.flush_flags.get(rx_id + 0) ! panic("ff")
+            let ff1 = pool.flush_flags.get(rx_id + 2) ! panic("ff")
+            let ff2 = pool.flush_flags.get(rx_id + 4) ! panic("ff")
+            let ff3 = pool.flush_flags.get(rx_id + 6) ! panic("ff")
+            let ff4 = pool.flush_flags.get(rx_id + 8) ! panic("ff")
+            let ff5 = pool.flush_flags.get(rx_id + 10) ! panic("ff")
+            let ff6 = pool.flush_flags.get(rx_id + 12) ! panic("ff")
+            let ff7 = pool.flush_flags.get(rx_id + 14) ! panic("ff")
+            let my_ff: atomic Array[atomic Array[u8]] = Array[atomic Array[u8]]{ ff0, ff1, ff2, ff3, ff4, ff5, ff6, ff7 }
+
+            let hl0 = holder_locks.get(rx_id + 0) ! panic("hl")
+            let hl1 = holder_locks.get(rx_id + 2) ! panic("hl")
+            let hl2 = holder_locks.get(rx_id + 4) ! panic("hl")
+            let hl3 = holder_locks.get(rx_id + 6) ! panic("hl")
+            let hl4 = holder_locks.get(rx_id + 8) ! panic("hl")
+            let hl5 = holder_locks.get(rx_id + 10) ! panic("hl")
+            let hl6 = holder_locks.get(rx_id + 12) ! panic("hl")
+            let hl7 = holder_locks.get(rx_id + 14) ! panic("hl")
+            let my_hl: atomic Array[core.Lock[SenderHolder]] = Array[core.Lock[SenderHolder]]{ hl0, hl1, hl2, hl3, hl4, hl5, hl6, hl7 }
+
+            thread.start(fn() {
+                let workers = Array[IoPortWorker]{}
+                let k: uint = 0
+                let pidx = rx_id
+                while pidx < NUM_PORTS {
+                    let port = (bp.to(uint) + pidx).to(u16)
+                    let sock = net.udp_server(host, port) ! panic("Failed to bind UDP port " + port)
+                    sock.set_receive_buffer(32 * 1024 * 1024) _
+                    sock.set_send_buffer(32 * 1024 * 1024) _
+                    sock.set_dont_fragment(true) _
+                    sock.read_timeout_ms = 20
+
+                    let snd = sock.sender()
+                    let hl = my_hl.get(k) ! panic("missing hl")
+                    lock hl as h : h.sender = snd
+
+                    let ff = my_ff.get(k) ! panic("missing ff")
+                    workers.append(IoPortWorker {
+                        sock_idx: pidx
+                        sock: sock
+                        inbox_lock: il
+                        flush_flag: ff
+                        secret: sec
+                        t0_ms: t0
+                        last_sweep_ms: t0
+                    })
+                    pidx += NUM_RX_THREADS
+                    k++
+                }
+
+                // All 8 ports on this RX thread are bound — signal main thread
+                ready_bar.wait() _
+
+                // Multiplex all 8 ports cooperatively on this single OS thread via io_uring/epoll!
+                let ci: uint = 1
+                while ci < workers.length {
+                    let w = workers.get(ci) ! break
+                    co w.run()
+                    ci++
+                }
+                let w0 = workers.get(0) ! return
+                w0.run()
+            }) ! panic("Failed to spawn UDP RX thread")
+            r++
+        }
+
+        // Wait until all 16 ports across both RX threads are bound and ready
         ready_bar.wait() _
 
         i = 0

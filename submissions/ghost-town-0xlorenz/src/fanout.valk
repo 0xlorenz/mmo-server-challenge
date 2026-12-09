@@ -12,6 +12,9 @@ use valk.sync
 use valk.thread
 
 value GSO_MAX_SEGS (45)
+value SEND_BATCH_CAP (32)
+value SEND_FLUSH_AT (26)
+value MAX_CHUNKS (6)
 value RETRY_BUDGET (24576)
 value SNAP_INIT_CAP (32768)
 
@@ -116,6 +119,8 @@ class FanSnapshot {
     slot_recv_next: Array[u32] (Array[u32]{ 1 x SNAP_INIT_CAP })
     slot_ev_off: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
     slot_ev_len: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
+    slot_unrel_off: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
+    slot_unrel_len: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
     slot_name_off: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
     slot_name_len: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
     slot_chat_off: Array[uint] (Array[uint]{ 0 x SNAP_INIT_CAP })
@@ -123,6 +128,7 @@ class FanSnapshot {
     slot_join_tick: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
 
     all_events: Array[u8] (Array[u8]{ 0 x 65536 })
+    all_unrel: Array[u8] (Array[u8]{ 0 x 65536 })
     all_names: Array[u8] (Array[u8]{ 0 x SNAP_INIT_CAP * NAME_STRIDE })
     all_chats: Array[u8] (Array[u8]{ 0 x 4096 })
     bcast: Array[u8] (Array[u8]{ 0 x 4096 })
@@ -150,6 +156,8 @@ class FanSnapshot {
             this.slot_recv_next.append(1)
             this.slot_ev_off.append(0)
             this.slot_ev_len.append(0)
+            this.slot_unrel_off.append(0)
+            this.slot_unrel_len.append(0)
             this.slot_name_off.append(0)
             this.slot_name_len.append(0)
             this.slot_chat_off.append(0)
@@ -185,8 +193,8 @@ class WorkerLocal {
     port_partitioned: bool
     slot_hot: Array[SlotHot] (Array[SlotHot]{ SlotHot {} x SNAP_INIT_CAP })
     slots: Array[?WorkerSlot] (Array[?WorkerSlot]{ null x SNAP_INIT_CAP })
-    // Single reusable L2-hot batch when port_partitioned, or per-port compact batches when strided
-    port_batch: net.UdpSendBatch (net.UdpSendBatch.new(32, 2 * DGRAM_MAX))
+    // Direct zero-copy net.UdpSendBatch (port-partitioned uses a single L2-hot batch; strided uses per-port batches)
+    port_batch: net.UdpSendBatch (net.UdpSendBatch.new(SEND_BATCH_CAP, 2 * DGRAM_MAX))
     batches: Array[net.UdpSendBatch] (.{})
 
     // L1D-cache-resident u16 stamp array (24 KB at 12k players!)
@@ -199,12 +207,15 @@ class WorkerLocal {
     enters_buf: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
     vis_scratch: Array[u32] (Array[u32]{ 0 x SNAP_INIT_CAP })
 
+    // Direct multi-chunk GSO buffer refs & segment counts (zero overflow_buf copy!)
+    chunk_bufs: Array[?ByteBuffer] (Array[?ByteBuffer]{ null x MAX_CHUNKS })
+    chunk_counts: Array[uint] (Array[uint]{ 0 x MAX_CHUNKS })
+
     chat_from: Array[u32] (.new(64))
     view_out: ByteBuffer (.new(2048))
     bcast_offs: Array[u32] (.new(16))
     bcast_lens: Array[u16] (.new(16))
     rel_compact: ByteBuffer (.new(4096))
-    overflow_buf: ByteBuffer (.new(65536))
 
     static fn new(wid: uint, nworkers: uint) WorkerLocal {
         let part = (NUM_PORTS % nworkers) == 0
@@ -216,7 +227,7 @@ class WorkerLocal {
         if !part {
             let i: uint = 0
             while i < NUM_PORTS {
-                wl.batches.append(net.UdpSendBatch.new(32, 2 * DGRAM_MAX))
+                wl.batches.append(net.UdpSendBatch.new(SEND_BATCH_CAP, 2 * DGRAM_MAX))
                 i++
             }
         }
@@ -299,7 +310,7 @@ class WorkerLocal {
         }
     }
 
-    // Zero-double-copy, zero-allocation direct-to-GSO packer with bulk run-length S_STATE memcpy!
+    // Zero-double-copy, direct multi-chunk GSO packer (NO overflow_buf!) with bulk S_STATE memcpy + unreliable frames!
     fn pack_and_send(
         tick: u32,
         v: uint,
@@ -315,6 +326,7 @@ class WorkerLocal {
         flags: u8,
         layer: u8,
         ev_slice: local &[u8],
+        unrel_slice: local &[u8],
         bcast_slice: local &[u8],
         recs_slice: local &[u8],
         send_starts_v: local &[u32],
@@ -322,7 +334,6 @@ class WorkerLocal {
         n_runs: uint,
         total_sends: uint,
         batch: net.UdpSendBatch,
-        sender: atomic net.UdpSender,
         slot_kill: atomic Array[u8],
         any_kill: atomic Array[u8]
     ) {
@@ -380,25 +391,25 @@ class WorkerLocal {
         }
 
         let buf = batch.next_buffer()
+        this.chunk_bufs[0] = buf
+        let chunk_idx: uint = 0
+        let chunk_segs: uint = 1
+        let segs: uint = 1
 
         let seg_start: uint = 0
         let nrel_at: uint = 0
         let nrel: u16 = 0
-        let segs: uint = 0
 
         // Open first segment
-        seg_start = buf.length
         buf.write_byte(K_DATA)
         buf.write_u32_le(sid)
         buf.write_u32_le(recv_next)
         buf.write_u32_le(tick)
         buf.write_u32_le(ws.next_seq)
         buf.write_byte(0)
-        buf.write_byte(0)
+        buf.write_byte(1)
         nrel_at = buf.length
         buf.write_u16_le(0)
-        nrel = 0
-        segs = 1
 
         // 1. Pack due reliable messages straight from ws.rel_buf (fresh always sent; retries capped by RETRY_BUDGET!)
         if ws.out_bytes > 0 {
@@ -414,9 +425,19 @@ class WorkerLocal {
                     let used = buf.length - seg_start
                     let room = DGRAM_MAX - used
                     if REL_HDR + blen > room && used > DATA_HDR {
+                        if segs >= 254 : break
                         write_u16_at(buf, nrel_at, nrel)
                         let pad = DGRAM_MAX - used
                         if pad > 0 : buf.fill(0, pad)
+
+                        if chunk_segs >= GSO_MAX_SEGS {
+                            this.chunk_counts[chunk_idx] = chunk_segs
+                            batch.commit_ipv4(sin_addr, sin_port, DGRAM_MAX.to(u16))
+                            chunk_idx += 1
+                            buf = batch.next_buffer()
+                            this.chunk_bufs[chunk_idx] = buf
+                            chunk_segs = 0
+                        }
 
                         seg_start = buf.length
                         buf.write_byte(K_DATA)
@@ -430,6 +451,7 @@ class WorkerLocal {
                         buf.write_u16_le(0)
                         nrel = 0
                         segs += 1
+                        chunk_segs += 1
                     }
                     buf.write_u32_le(m.seq)
                     buf.write_u16_le(m.len)
@@ -451,9 +473,19 @@ class WorkerLocal {
                 let cur_used = buf.length - seg_start
                 let cur_room = DGRAM_MAX - cur_used
                 if cur_room < state_hdr + STATE_RECORD_SIZE {
+                    if segs >= 254 : break
                     write_u16_at(buf, nrel_at, nrel)
                     let pad = DGRAM_MAX - cur_used
                     if pad > 0 : buf.fill(0, pad)
+
+                    if chunk_segs >= GSO_MAX_SEGS {
+                        this.chunk_counts[chunk_idx] = chunk_segs
+                        batch.commit_ipv4(sin_addr, sin_port, DGRAM_MAX.to(u16))
+                        chunk_idx += 1
+                        buf = batch.next_buffer()
+                        this.chunk_bufs[chunk_idx] = buf
+                        chunk_segs = 0
+                    }
 
                     seg_start = buf.length
                     buf.write_byte(K_DATA)
@@ -467,6 +499,7 @@ class WorkerLocal {
                     buf.write_u16_le(0)
                     nrel = 0
                     segs += 1
+                    chunk_segs += 1
                     continue
                 }
                 let fit = (cur_room - state_hdr) / STATE_RECORD_SIZE
@@ -495,12 +528,63 @@ class WorkerLocal {
             }
         }
 
+        // 2.5. Write transient unreliable extension frames (e.g. S_HAZARD projectiles/rings)
+        if unrel_slice.length > 0 {
+            let up: uint = 0
+            let ulen = unrel_slice.length
+            while up + 2 <= ulen {
+                let flen = 2 + slice_u16_le(unrel_slice, up).to(uint)
+                if up + flen > ulen : break
+                let cur_used = buf.length - seg_start
+                if DGRAM_MAX - cur_used < flen && cur_used > DATA_HDR {
+                    if segs >= 254 : break
+                    write_u16_at(buf, nrel_at, nrel)
+                    let pad = DGRAM_MAX - cur_used
+                    if pad > 0 : buf.fill(0, pad)
+
+                    if chunk_segs >= GSO_MAX_SEGS {
+                        this.chunk_counts[chunk_idx] = chunk_segs
+                        batch.commit_ipv4(sin_addr, sin_port, DGRAM_MAX.to(u16))
+                        chunk_idx += 1
+                        buf = batch.next_buffer()
+                        this.chunk_bufs[chunk_idx] = buf
+                        chunk_segs = 0
+                    }
+
+                    seg_start = buf.length
+                    buf.write_byte(K_DATA)
+                    buf.write_u32_le(sid)
+                    buf.write_u32_le(recv_next)
+                    buf.write_u32_le(tick)
+                    buf.write_u32_le(ws.next_seq)
+                    buf.write_byte(segs.to(u8))
+                    buf.write_byte(0)
+                    nrel_at = buf.length
+                    buf.write_u16_le(0)
+                    nrel = 0
+                    segs += 1
+                    chunk_segs += 1
+                }
+                buf.write(unrel_slice.view(up, flen))
+                up += flen
+            }
+        }
+
         // 3. Write S_TICK_END (21 bytes) directly into current or fresh segment
         let te_used = buf.length - seg_start
         if DGRAM_MAX - te_used < 21 && te_used > DATA_HDR {
             write_u16_at(buf, nrel_at, nrel)
             let pad = DGRAM_MAX - te_used
             if pad > 0 : buf.fill(0, pad)
+
+            if chunk_segs >= GSO_MAX_SEGS {
+                this.chunk_counts[chunk_idx] = chunk_segs
+                batch.commit_ipv4(sin_addr, sin_port, DGRAM_MAX.to(u16))
+                chunk_idx += 1
+                buf = batch.next_buffer()
+                this.chunk_bufs[chunk_idx] = buf
+                chunk_segs = 0
+            }
 
             seg_start = buf.length
             buf.write_byte(K_DATA)
@@ -514,35 +598,29 @@ class WorkerLocal {
             buf.write_u16_le(0)
             nrel = 0
             segs += 1
+            chunk_segs += 1
         }
         write_tick_end(buf, tick, move_seq, vx, vy, flags, layer)
 
-        // Finalize final segment and patch nseg in every segment header
+        // Finalize final segment, commit final chunk, and patch nseg across all chunks in-place (ZERO copy!)
         write_u16_at(buf, nrel_at, nrel)
-        let nseg_u8 = segs.to(u8)
-        let s: uint = 0
-        while s < segs {
-            buf[s * DGRAM_MAX + NSEG_AT] = nseg_u8
-            s++
-        }
+        this.chunk_counts[chunk_idx] = chunk_segs
+        batch.commit_ipv4(sin_addr, sin_port, chunk_segs > 1 ? DGRAM_MAX.to(u16) : 0)
 
-        if segs <= GSO_MAX_SEGS {
-            batch.commit_ipv4(sin_addr, sin_port, segs > 1 ? DGRAM_MAX.to(u16) : 0)
-            if batch.is_full() : sender.send_batch(batch)
-        } else {
-            this.overflow_buf.clear()
-            this.overflow_buf.write(buf)
-            let total_bytes = this.overflow_buf.length
-            let off: uint = 0
-            let max_chunk = GSO_MAX_SEGS * DGRAM_MAX
-            while off < total_bytes {
-                let cbytes = total_bytes - off
-                if cbytes > max_chunk : cbytes = max_chunk
-                let dst = batch.next_buffer()
-                dst.write(this.overflow_buf.view(off, cbytes))
-                batch.commit_ipv4(sin_addr, sin_port, cbytes > DGRAM_MAX ? DGRAM_MAX.to(u16) : 0)
-                if batch.is_full() : sender.send_batch(batch)
-                off += cbytes
+        if segs > 1 {
+            let nseg_u8 = segs.to(u8)
+            let ci: uint = 0
+            while ci <= chunk_idx {
+                let cb = this.chunk_bufs[ci]
+                if isset(cb) {
+                    let cnt = this.chunk_counts[ci]
+                    let s: uint = 0
+                    while s < cnt {
+                        cb[s * DGRAM_MAX + NSEG_AT] = nseg_u8
+                        s++
+                    }
+                }
+                ci++
             }
         }
     }
@@ -560,17 +638,20 @@ class WorkerLocal {
         move_seq: u32,
         flags: u8,
         layer: u8,
+        unrel_slice: local &[u8],
         recs_slice: local &[u8],
         send_starts_v: local &[u32],
         send_lens_v: local &[u32],
         n_runs: uint,
         total_sends: uint,
-        batch: net.UdpSendBatch,
-        sender: atomic net.UdpSender
+        batch: net.UdpSendBatch
     ) {
         let buf = batch.next_buffer()
-        let seg_start: uint = 0
+        this.chunk_bufs[0] = buf
+        let chunk_idx: uint = 0
+        let chunk_segs: uint = 1
         let segs: uint = 1
+        let seg_start: uint = 0
 
         buf.write_byte(K_DATA)
         buf.write_u32_le(sid)
@@ -590,8 +671,18 @@ class WorkerLocal {
                 let cur_used = buf.length - seg_start
                 let cur_room = DGRAM_MAX - cur_used
                 if cur_room < state_hdr + STATE_RECORD_SIZE {
+                    if segs >= 254 : break
                     let pad = DGRAM_MAX - cur_used
                     if pad > 0 : buf.fill(0, pad)
+
+                    if chunk_segs >= GSO_MAX_SEGS {
+                        this.chunk_counts[chunk_idx] = chunk_segs
+                        batch.commit_ipv4(sin_addr, sin_port, DGRAM_MAX.to(u16))
+                        chunk_idx += 1
+                        buf = batch.next_buffer()
+                        this.chunk_bufs[chunk_idx] = buf
+                        chunk_segs = 0
+                    }
 
                     seg_start = buf.length
                     buf.write_byte(K_DATA)
@@ -603,6 +694,7 @@ class WorkerLocal {
                     buf.write_byte(0)
                     buf.write_u16_le(0)
                     segs += 1
+                    chunk_segs += 1
                     continue
                 }
                 let fit = (cur_room - state_hdr) / STATE_RECORD_SIZE
@@ -631,10 +723,57 @@ class WorkerLocal {
             }
         }
 
+        if unrel_slice.length > 0 {
+            let up: uint = 0
+            let ulen = unrel_slice.length
+            while up + 2 <= ulen {
+                let flen = 2 + slice_u16_le(unrel_slice, up).to(uint)
+                if up + flen > ulen : break
+                let cur_used = buf.length - seg_start
+                if DGRAM_MAX - cur_used < flen && cur_used > DATA_HDR {
+                    if segs >= 254 : break
+                    let pad = DGRAM_MAX - cur_used
+                    if pad > 0 : buf.fill(0, pad)
+
+                    if chunk_segs >= GSO_MAX_SEGS {
+                        this.chunk_counts[chunk_idx] = chunk_segs
+                        batch.commit_ipv4(sin_addr, sin_port, DGRAM_MAX.to(u16))
+                        chunk_idx += 1
+                        buf = batch.next_buffer()
+                        this.chunk_bufs[chunk_idx] = buf
+                        chunk_segs = 0
+                    }
+
+                    seg_start = buf.length
+                    buf.write_byte(K_DATA)
+                    buf.write_u32_le(sid)
+                    buf.write_u32_le(recv_next)
+                    buf.write_u32_le(tick)
+                    buf.write_u32_le(next_seq)
+                    buf.write_byte(segs.to(u8))
+                    buf.write_byte(0)
+                    buf.write_u16_le(0)
+                    segs += 1
+                    chunk_segs += 1
+                }
+                buf.write(unrel_slice.view(up, flen))
+                up += flen
+            }
+        }
+
         let te_used = buf.length - seg_start
         if DGRAM_MAX - te_used < 21 && te_used > DATA_HDR {
             let pad = DGRAM_MAX - te_used
             if pad > 0 : buf.fill(0, pad)
+
+            if chunk_segs >= GSO_MAX_SEGS {
+                this.chunk_counts[chunk_idx] = chunk_segs
+                batch.commit_ipv4(sin_addr, sin_port, DGRAM_MAX.to(u16))
+                chunk_idx += 1
+                buf = batch.next_buffer()
+                this.chunk_bufs[chunk_idx] = buf
+                chunk_segs = 0
+            }
 
             seg_start = buf.length
             buf.write_byte(K_DATA)
@@ -646,35 +785,27 @@ class WorkerLocal {
             buf.write_byte(0)
             buf.write_u16_le(0)
             segs += 1
+            chunk_segs += 1
         }
         write_tick_end(buf, tick, move_seq, vx, vy, flags, layer)
 
+        this.chunk_counts[chunk_idx] = chunk_segs
+        batch.commit_ipv4(sin_addr, sin_port, chunk_segs > 1 ? DGRAM_MAX.to(u16) : 0)
+
         if segs > 1 {
             let nseg_u8 = segs.to(u8)
-            let s: uint = 0
-            while s < segs {
-                buf[s * DGRAM_MAX + NSEG_AT] = nseg_u8
-                s++
-            }
-        }
-
-        if segs <= GSO_MAX_SEGS {
-            batch.commit_ipv4(sin_addr, sin_port, segs > 1 ? DGRAM_MAX.to(u16) : 0)
-            if batch.is_full() : sender.send_batch(batch)
-        } else {
-            this.overflow_buf.clear()
-            this.overflow_buf.write(buf)
-            let total_bytes = this.overflow_buf.length
-            let off: uint = 0
-            let max_chunk = GSO_MAX_SEGS * DGRAM_MAX
-            while off < total_bytes {
-                let cbytes = total_bytes - off
-                if cbytes > max_chunk : cbytes = max_chunk
-                let dst = batch.next_buffer()
-                dst.write(this.overflow_buf.view(off, cbytes))
-                batch.commit_ipv4(sin_addr, sin_port, cbytes > DGRAM_MAX ? DGRAM_MAX.to(u16) : 0)
-                if batch.is_full() : sender.send_batch(batch)
-                off += cbytes
+            let ci: uint = 0
+            while ci <= chunk_idx {
+                let cb = this.chunk_bufs[ci]
+                if isset(cb) {
+                    let cnt = this.chunk_counts[ci]
+                    let s: uint = 0
+                    while s < cnt {
+                        cb[s * DGRAM_MAX + NSEG_AT] = nseg_u8
+                        s++
+                    }
+                }
+                ci++
             }
         }
     }
@@ -747,12 +878,15 @@ fn process_viewer(
     s_recv_next_v: local &[u32],
     s_ev_off_v: local &[uint],
     s_ev_len_v: local &[uint],
+    s_unrel_off_v: local &[uint],
+    s_unrel_len_v: local &[uint],
     s_name_off_v: local &[uint],
     s_name_len_v: local &[uint],
     s_chat_off_v: local &[uint],
     s_chat_len_v: local &[uint],
     s_join_tick_v: local &[u32],
     all_events: local &[u8],
+    all_unrel: local &[u8],
     all_names: local &[u8],
     all_chats: local &[u8],
     bcast_slice: local &[u8],
@@ -764,7 +898,6 @@ fn process_viewer(
     vis_scratch_v: local mut &[u32],
     slot_hot_v: local mut &[SlotHot],
     batch: net.UdpSendBatch,
-    sender: atomic net.UdpSender,
     slot_kill: atomic Array[u8],
     any_kill: atomic Array[u8]
 ) {
@@ -1144,6 +1277,8 @@ fn process_viewer(
 
         let ev_len = s_ev_len_v[v]
         let ev_slice = ev_len > 0 ? all_events.view(s_ev_off_v[v], ev_len) : all_events.view(0, 0)
+        let ur_len = s_unrel_len_v[v]
+        let unrel_slice = ur_len > 0 ? all_unrel.view(s_unrel_off_v[v], ur_len) : all_unrel.view(0, 0)
         wl.pack_and_send(
             tick,
             v,
@@ -1159,6 +1294,7 @@ fn process_viewer(
             s_flags_v[v],
             s_layer_v[v],
             ev_slice,
+            unrel_slice,
             bcast_slice,
             recs_slice,
             send_starts_v,
@@ -1166,7 +1302,6 @@ fn process_viewer(
             n_runs,
             total_sends,
             batch,
-            sender,
             slot_kill,
             any_kill
         )
@@ -1310,6 +1445,8 @@ fn process_viewer(
         }
 
     let ev_len = s_ev_len_v[v]
+    let ur_len = s_unrel_len_v[v]
+    let unrel_slice = ur_len > 0 ? all_unrel.view(s_unrel_off_v[v], ur_len) : all_unrel.view(0, 0)
     if ne == 0 && sh.out_bytes == 0 && ev_len == 0 && wl.bcast_offs.length == 0 {
         wl.pack_and_send_unrel(
             tick,
@@ -1323,13 +1460,13 @@ fn process_viewer(
             s_move_seq_v[v],
             s_flags_v[v],
             s_layer_v[v],
+            unrel_slice,
             recs_slice,
             send_starts_v,
             send_lens_v,
             n_runs,
             total_sends,
-            batch,
-            sender
+            batch
         )
         return
     }
@@ -1367,7 +1504,7 @@ fn process_viewer(
         }
     }
 
-    // Direct-to-GSO pack & send (reliable + bulk S_STATE + S_TICK_END)
+    // Direct-to-GSO pack & send (reliable + bulk S_STATE + unrel + S_TICK_END)
     let ev_slice = ev_len > 0 ? all_events.view(s_ev_off_v[v], ev_len) : all_events.view(0, 0)
     wl.pack_and_send(
         tick,
@@ -1384,6 +1521,7 @@ fn process_viewer(
         s_flags_v[v],
         s_layer_v[v],
         ev_slice,
+        unrel_slice,
         bcast_slice,
         recs_slice,
         send_starts_v,
@@ -1391,7 +1529,6 @@ fn process_viewer(
         n_runs,
         total_sends,
         batch,
-        sender,
         slot_kill,
         any_kill
     )
@@ -1442,6 +1579,8 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
         let s_recv_next_v = snap.slot_recv_next.view(0, n)
         let s_ev_off_v = snap.slot_ev_off.view(0, n)
         let s_ev_len_v = snap.slot_ev_len.view(0, n)
+        let s_unrel_off_v = snap.slot_unrel_off.view(0, n)
+        let s_unrel_len_v = snap.slot_unrel_len.view(0, n)
         let s_name_off_v = snap.slot_name_off.view(0, n)
         let s_name_len_v = snap.slot_name_len.view(0, n)
         let s_chat_off_v = snap.slot_chat_off.view(0, n)
@@ -1449,6 +1588,7 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
         let s_join_tick_v = snap.slot_join_tick.view(0, n)
 
         let all_events = snap.all_events.view(0, snap.all_events.length)
+        let all_unrel = snap.all_unrel.view(0, snap.all_unrel.length)
         let all_names = snap.all_names.view(0, snap.all_names.length)
         let all_chats = snap.all_chats.view(0, snap.all_chats.length)
 
@@ -1461,7 +1601,7 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
 
         if wl.port_partitioned {
             // EXCLUSIVE SOCKET OWNERSHIP: each worker owns ports p = wid, wid + num_workers, ...
-            // Zero cross-thread kernel UDP socket spinlock contention + 1 L2-hot UdpSendBatch!
+            // Viewers per port are in SPATIAL CELL ORDER; writes go ZERO-COPY straight into net.UdpSendBatch!
             let p = wl.worker_id
             let stride = wl.num_workers
             let batch = wl.port_batch
@@ -1499,12 +1639,15 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
                         s_recv_next_v,
                         s_ev_off_v,
                         s_ev_len_v,
+                        s_unrel_off_v,
+                        s_unrel_len_v,
                         s_name_off_v,
                         s_name_len_v,
                         s_chat_off_v,
                         s_chat_len_v,
                         s_join_tick_v,
                         all_events,
+                        all_unrel,
                         all_names,
                         all_chats,
                         bcast_slice,
@@ -1516,10 +1659,12 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
                         vis_scratch_v,
                         slot_hot_v,
                         batch,
-                        sender,
                         slot_kill,
                         any_kill
                     )
+                    if batch.count >= SEND_FLUSH_AT {
+                        sender.send_batch(batch)
+                    }
                     pi++
                 }
                 if batch.count > 0 {
@@ -1569,12 +1714,15 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
                         s_recv_next_v,
                         s_ev_off_v,
                         s_ev_len_v,
+                        s_unrel_off_v,
+                        s_unrel_len_v,
                         s_name_off_v,
                         s_name_len_v,
                         s_chat_off_v,
                         s_chat_len_v,
                         s_join_tick_v,
                         all_events,
+                        all_unrel,
                         all_names,
                         all_chats,
                         bcast_slice,
@@ -1586,18 +1734,20 @@ fn fan_worker_tick(sl: core.RwLock[FanSnapshot], wl: WorkerLocal, slot_kill: ato
                         vis_scratch_v,
                         slot_hot_v,
                         batch,
-                        sender,
                         slot_kill,
                         any_kill
                     )
+                    if batch.count >= SEND_FLUSH_AT {
+                        sender.send_batch(batch)
+                    }
                 }
                 v += stride
             }
             let s: uint = 0
             while s < NUM_PORTS {
                 let b = wl.batches.get(s) ! break
+                let snd = snap.senders.get(s) ! break
                 if b.count > 0 {
-                    let snd = snap.senders.get(s) ! break
                     snd.send_batch(b)
                 }
                 s++

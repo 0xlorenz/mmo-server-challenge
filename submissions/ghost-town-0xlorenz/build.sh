@@ -17,4 +17,4 @@ if ! command -v valk >/dev/null 2>&1; then
 fi
 
 cp -f terrain.txt web/terrain.txt
-valk build ./src --release --static --no-system-libs -o ./ghost-town-server
+valk build ./src --release --cpu native --static --no-system-libs -o ./ghost-town-server
