@@ -1129,14 +1129,13 @@ class World {
         this.next_id += 1
         let name = clean_name(raw_name, id)
 
-        // Spread spawns uniformly across the non-aggressive Southern & Central Frontier (x=50..9950, y=3800..9950)
-        // Keeps new players clear of aggressive Northern Revenants/Lords (y <= 3650) while thinning stationary crowds
+        // Spread spawns uniformly across the bottom 30% Southern Frontier (x=50..9950, y=7000..9950)
         let sx: f32 = 4150.0
         let sy: f32 = 8820.0
         let tries: uint = 0
         while tries < 32 {
             let cx = (50.0 + this.rng.draw_f64() * 9900.0).to(f32)
-            let cy = (3800.0 + this.rng.draw_f64() * 6150.0).to(f32)
+            let cy = (7000.0 + this.rng.draw_f64() * 2950.0).to(f32)
             if this.map.allowed_at(cx, cy, 0) {
                 sx = cx
                 sy = cy
